@@ -1,0 +1,20 @@
+# Omnigent's single-user server and this machine's host daemon.
+# enable-remote writes the EnvironmentFile.
+[Unit]
+Description=Omnigent web UI and host daemon (loopback only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/home/agent
+Environment=PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=OMNIGENT_HOST_NO_OPEN=1
+EnvironmentFile=-/etc/dev-agent/omnigent-remote.env
+ExecStart=/home/agent/.local/share/uv/tools/omnigent/bin/python -m omnigent.host.service_entry --local
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

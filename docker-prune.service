@@ -1,0 +1,12 @@
+# Started weekly by docker-prune.timer. Fails when / stays above
+# DISK_MAX_PERCENT, so `systemctl --failed` shows it.
+[Unit]
+Description=Remove unused Docker images and build cache older than PRUNE_AGE
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=PRUNE_AGE=168h
+Environment=DISK_MAX_PERCENT=85
+ExecStart=/usr/local/sbin/docker-prune

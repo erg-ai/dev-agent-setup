@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Proves the tailnet policy denies this server outbound connections to another
+# tailnet device, and that the Omnigent UI answers at https://<MagicDNS name>/.
+#
+# Usage: sudo verify-tailnet-isolation PEER_IP PORT
+#   PEER_IP  tailnet IPv4 address of one of your devices, e.g. the desktop
+#   PORT     any TCP port on it, e.g. 22
+#
+# The probe passes only on positive evidence of an ACL denial: the TCP connect
+# must time out AND the peer must answer with a TSMP "rejected due to acl"
+# message, which this node's tailscaled logs. A connect or a refusal means the
+# SYN got through the policy; a timeout without that message means something
+# else dropped it (peer offline, shields-up, host firewall). All three fail.
+set -euo pipefail
+
+UNIT=omnigent.service
+
+log() { echo "verify-tailnet-isolation: $*"; }
+die() { echo "verify-tailnet-isolation: FAIL: $*" >&2; exit 1; }
+
+[[ $# -eq 2 ]] || { echo "usage: sudo $0 PEER_IP PORT" >&2; exit 2; }
+peer=$1 port=$2
+[[ $peer =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "PEER_IP '$peer' is not a tailnet IPv4 address (100.x.y.z)"
+if ! [[ $port =~ ^[0-9]{1,5}$ ]] || ((port < 1 || port > 65535)); then die "PORT '$port' is not a TCP port"; fi
+[[ $EUID -eq 0 ]] || die "run as root (it reads the tailscaled journal): sudo $0 $*"
+
+status=$(tailscale status --json) || die "'tailscale status' failed. Is tailscaled running?"
+state=$(jq -r '.BackendState' <<<"$status")
+[[ $state == Running ]] || die "this node is not logged in to a tailnet (tailscale state: $state)"
+tags=$(jq -r '(.Self.Tags // []) | join(",")' <<<"$status")
+[[ -n $tags ]] || die "this node carries no tag, so it acts with its user's identity; re-join with its tagged auth key"
+name=$(jq -r '.Self.DNSName | rtrimstr(".")' <<<"$status")
+self_ip=$(jq -r '.Self.TailscaleIPs[0]' <<<"$status")
+[[ $peer != "$self_ip" ]] || die "$peer is this server; give the address of another device"
+jq -e --arg ip "$peer" '[.Peer[]?.TailscaleIPs[]?] | index($ip)' <<<"$status" >/dev/null \
+  || die "$peer is not in this node's peer list. Pick a device the policy allows to reach this server (one of yours)."
+log "this node: $name ($self_ip, $tags); peer: $peer"
+
+tailscale ping --until-direct=false -c 5 --timeout 3s "$peer" \
+  || die "control failed: no disco pong from $peer. It is offline or unreachable, so a blocked connection would prove nothing."
+log "ok   control: $peer is online and answers disco pings (these bypass the policy)"
+
+since=$(date +%s)
+rc=0
+timeout 8 bash -c "</dev/tcp/$peer/$port" 2>/dev/null || rc=$?
+case $rc in
+  0) die "$name -> $peer:$port CONNECTED. The tailnet policy lets $tags open connections. Remove every rule with $tags as a source." ;;
+  124) ;;
+  *) die "$name -> $peer:$port was refused (exit $rc): the SYN reached $peer's TCP stack, so the tailnet policy let it through. Remove every rule with $tags as a source." ;;
+esac
+sleep 2
+if ! journalctl -u tailscaled --since "@$since" -o cat | grep -F -- "> $peer:$port rejected due to acl"; then
+  die "$name -> $peer:$port timed out, but $peer sent no ACL rejection. Something other than the tailnet policy dropped it (peer offline, shields-up, or a host firewall), so this does not prove the policy denies $tags."
+fi
+log "ok   $name -> $peer:$port timed out and $peer reported: rejected due to acl"
+
+curl -fsS -o /dev/null -m 120 --resolve "$name:443:$self_ip" "https://$name/" \
+  || die "Omnigent UI did not answer at https://$name/. Run: sudo enable-remote; check: journalctl -u $UNIT"
+log "ok   Omnigent UI answers at https://$name/"
+log "passed"

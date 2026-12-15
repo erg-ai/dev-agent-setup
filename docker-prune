@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Removes Docker images that no container (running or stopped) uses and build
+# cache, both older than PRUNE_AGE, then fails if / is still above
+# DISK_MAX_PERCENT. Never removes containers or volumes.
+# docker-prune.service sets both variables.
+set -euo pipefail
+age=${PRUNE_AGE:?}
+max=${DISK_MAX_PERCENT:?}
+
+docker image prune --all --force --filter "until=$age"
+docker builder prune --force --filter "until=$age"
+
+used=$(df --output=pcent / | tail -n1 | tr -dc 0-9)
+echo "docker-prune: / is ${used}% used (limit ${max}%)"
+if ((used > max)); then
+  echo "docker-prune: / is still above ${max}% after pruning; see what fills it with: sudo du -xh --max-depth=3 / | sort -h | tail -20" >&2
+  exit 1
+fi

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Runs provision.sh twice in a fresh ubuntu:26.04 container and checks tool
+# versions after each run; the second run must download nothing. Then checks
+# that provision.sh refuses another Ubuntu release and another architecture.
+# Not exercised here: the Docker daemon and omnigent.service (the container
+# has no systemd), so only the docker client version is checked.
+#
+# Usage: ci/container-provision-test [LOG_DIR]
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+log_dir=$(realpath "${1:-$(mktemp -d)}")
+mkdir -p "$log_dir"
+
+docker run --rm -v "$repo:/src:ro" -v "$log_dir:/logs" ubuntu:26.04 bash -c '
+  set -euo pipefail
+  for run in 1 2; do
+    echo "=== provision run $run"
+    /src/provision.sh /src/versions.env 2>&1 | tee "/logs/provision-run$run.log"
+    echo "=== check-versions after run $run"
+    sudo -u agent -H bash -l /src/check-versions.sh /src/versions.env
+  done
+  if grep "sha256 ok" /logs/provision-run2.log; then
+    echo "FAIL provision run 2 downloaded the files above; it should have found them installed" >&2
+    exit 1
+  fi
+  echo "ok   provision run 2 downloaded nothing"
+'
+
+# refuses IMAGE SETUP WANT: provision.sh must exit non-zero in IMAGE after
+# running SETUP, printing WANT.
+refuses() {
+  local image=$1 setup=$2 want=$3 status=0 out
+  out=$(docker run --rm -v "$repo:/src:ro" "$image" bash -c "$setup /src/provision.sh /src/versions.env" 2>&1) || status=$?
+  echo "$out"
+  if ((status == 0)); then
+    echo "FAIL provision.sh exited 0 in $image ($setup)" >&2; exit 1
+  fi
+  grep -qF -- "$want" <<<"$out" || { echo "FAIL exit $status in $image without: $want" >&2; exit 1; }
+  echo "ok   provision.sh refused ($image $setup): $want"
+}
+
+refuses ubuntu:24.04 "" "runs Ubuntu 'noble'"
+refuses ubuntu:26.04 \
+  "printf '#!/bin/sh\necho arm64\n' > /usr/local/bin/dpkg && chmod +x /usr/local/bin/dpkg &&" \
+  "this machine is arm64"
