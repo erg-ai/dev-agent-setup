@@ -77,45 +77,55 @@ everything, and enables `omnigent.service`. It is idempotent.
 In the Tailscale admin console:
 
 1. **DNS:** enable MagicDNS, then HTTPS Certificates.
-2. **Access controls:** give each server its own tag and let only its owner
-   reach it, on port 443. For two people:
+2. **Access controls:** every agent server carries `tag:agent` plus its
+   owner's tag. For two people:
 
    ```json
    {
      "tagOwners": {
-       "tag:agent-alice": ["alice@github"],
-       "tag:agent-bob": ["bob@github"]
+       "tag:agent": ["alice@github"],
+       "tag:alice": ["alice@github"],
+       "tag:bob": ["alice@github"]
      },
      "grants": [
        { "src": ["alice@github"], "dst": ["alice@github"], "ip": ["*"] },
        { "src": ["bob@github"], "dst": ["bob@github"], "ip": ["*"] },
-       { "src": ["alice@github"], "dst": ["tag:agent-alice"], "ip": ["tcp:443"] },
-       { "src": ["bob@github"], "dst": ["tag:agent-bob"], "ip": ["tcp:443"] }
+       { "src": ["alice@github"], "dst": ["tag:alice"], "ip": ["tcp:443"] },
+       { "src": ["bob@github"], "dst": ["tag:bob"], "ip": ["tcp:443"] }
      ],
      "tests": [
        {
          "src": "alice@github",
-         "accept": ["tag:agent-alice:443"],
-         "deny": ["tag:agent-bob:443", "tag:agent-alice:22", "tag:agent-alice:6767"]
+         "accept": ["tag:alice:443"],
+         "deny": ["tag:bob:443", "tag:alice:22", "tag:alice:6767"]
        },
        {
-         "src": "tag:agent-alice",
-         "deny": ["alice@github:22", "bob@github:22", "tag:agent-bob:443"]
+         "src": "tag:agent",
+         "deny": ["alice@github:22", "bob@github:22"]
+       },
+       {
+         "src": "tag:alice",
+         "deny": ["tag:bob:443"]
        }
      ]
    }
    ```
 
-   - No rule may have an agent tag, `*` or `autogroup:tagged` as `src`.
-     Delete the default allow-all rule.
+   - Tags add up, never intersect: a grant to `tag:alice` reaches every
+     device carrying `tag:alice`. Put a person's tag only on their agent
+     server; `tag:agent` reaches every agent server.
+   - Who reaches which agent lives in the grants' `src` lists. To share
+     Bob's agent with Alice, add her to the `tag:bob` grant.
+   - No rule may have `tag:agent`, a person's tag, `*` or
+     `autogroup:tagged` as `src`. Delete the default allow-all rule.
    - A tagged device has no user identity, so `alice@github` as `src` or
      `dst` never matches an agent server.
    - Tailscale refuses to save a policy whose `tests` fail. Add a test pair
      per person.
-   - Never give an agent tag the `funnel` node attribute.
+   - Never give an agent server the `funnel` node attribute.
 3. **Settings, Keys:** for each server, an auth key that is single-use,
-   not ephemeral, pre-approved, tagged with that server's tag, and short-lived
-   (1 day).
+   not ephemeral, pre-approved, tagged `tag:agent` and the owner's tag, and
+   short-lived (1 day).
 
 ### 4. Join the tailnet
 
@@ -123,7 +133,7 @@ On the server, without the key landing in shell history:
 
 ```sh
 read -rs TS_KEY && printf '%s' "$TS_KEY" \
-  | sudo tailscale up --auth-key=file:/dev/stdin --advertise-tags=tag:agent-<name> \
+  | sudo tailscale up --auth-key=file:/dev/stdin --advertise-tags=tag:agent,tag:<owner> \
   && unset TS_KEY
 sudo enable-remote
 sudo verify-tailnet-isolation <tailnet IP of one of your devices> 22
