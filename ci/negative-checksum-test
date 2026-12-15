@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Corrupts one pinned checksum at a time and requires provision.sh to
+# fail with a checksum-mismatch error for that file.
+#
+# Usage: ci/negative-checksum-test
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+bad=0000000000000000000000000000000000000000000000000000000000000000
+
+# corrupt NAME SED_EXPR FILE: applies SED_EXPR to versions.env and requires
+# provision.sh to stop with a checksum mismatch for FILE.
+corrupt() {
+  local name=$1 expr=$2 file=$3 status=0
+  sed "$expr" "$repo/versions.env" > "$work/versions.env"
+  if cmp -s "$repo/versions.env" "$work/versions.env"; then
+    echo "NEGATIVE TEST FAILED: could not corrupt $name" >&2; exit 1
+  fi
+  docker run --rm -v "$repo:/src:ro" -v "$work:/bad:ro" ubuntu:24.04 \
+    /src/provision.sh /bad/versions.env > "$work/out.log" 2>&1 || status=$?
+  cat "$work/out.log"
+  if ((status == 0)); then
+    echo "NEGATIVE TEST FAILED: provision.sh exited 0 with a corrupted $name" >&2; exit 1
+  fi
+  grep -q "ERROR: checksum mismatch for $file" "$work/out.log" \
+    || { echo "NEGATIVE TEST FAILED: exit $status but no checksum-mismatch error for $file in output" >&2; exit 1; }
+  echo "negative test passed: provision.sh exited $status on corrupted $name"
+}
+
+corrupt NODE_SHA256 "s/^NODE_SHA256=.*/NODE_SHA256=$bad/" node.tar.xz
+corrupt GO_SHA256 "s/^GO_SHA256=.*/GO_SHA256=$bad/" go.tar.gz

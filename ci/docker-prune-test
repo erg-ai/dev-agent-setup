@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Boots a privileged ubuntu:24.04 container under real systemd with its own
+# Docker daemon (pinned major from versions.env), installs the prune timer
+# with `provision.sh VERSIONS_FILE docker-prune` (twice) and checks, once with
+# the containerd image store (Docker 29's default on a fresh install) and once
+# with the classic overlay2 store (kept by daemons upgraded from Docker 28):
+#  - systemd-analyze verify accepts the units; the timer is enabled and active.
+#  - With PRUNE_AGE shortened to AGE seconds by a drop-in, against an unused
+#    image older than AGE, an unused image newer than AGE, two images older
+#    than AGE used by a running and a stopped container, and a named volume:
+#    only the old unused image (and its pulled base) goes; both containers and
+#    the volume with its data stay; build cache older than AGE goes.
+#  - With DISK_MAX_PERCENT=0 the unit fails and `systemctl --failed` lists it.
+#  - Negative controls, each in a fresh container: the same state check must
+#    fail when the installed script drops the `until` filter (the fresh image
+#    goes), also prunes volumes (the volume goes), or uses `docker system
+#    prune` (the stopped container goes).
+#
+# Usage: ci/docker-prune-test [LOG_DIR]
+#   Each scenario's provision output, unit journal and state checks go to
+#   LOG_DIR (default: a new temporary directory, printed at the end), and each
+#   mutant's diff against docker-prune, taken while applied.
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+logs=${1:-$(mktemp -d)}
+mkdir -p "$logs"
+logs=$(cd "$logs" && pwd)
+# shellcheck source=../versions.env
+source "$repo/versions.env"
+image=dev-agent-docker-prune-test
+age=15
+base=busybox:1.37
+ctr=
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+in_ctr() { docker exec "$ctr" "$@"; }
+cleanup() {
+  [[ -z $ctr ]] || docker rm -fv "$ctr" >/dev/null
+  ctr=
+}
+trap cleanup EXIT
+
+docker build -q -t "$image" \
+  --build-arg DOCKER_KEY_URL="$DOCKER_KEY_URL" --build-arg DOCKER_KEY_FPR="$DOCKER_KEY_FPR" \
+  --build-arg DOCKER_CE_MAJOR="$DOCKER_CE_MAJOR" --build-arg CONTAINERD_MAJOR="$CONTAINERD_MAJOR" \
+  - <<'EOF' >/dev/null
+FROM ubuntu:24.04
+ARG DOCKER_KEY_URL DOCKER_KEY_FPR DOCKER_CE_MAJOR CONTAINERD_MAJOR
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      systemd dbus ca-certificates curl gnupg iptables >/dev/null \
+ && rm -f /usr/sbin/policy-rc.d \
+ && install -d -m 0755 /etc/apt/keyrings \
+ && curl -fsSL "$DOCKER_KEY_URL" -o /etc/apt/keyrings/docker.asc \
+ && fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '$1=="fpr" {print $10; exit}') \
+ && [ "$fpr" = "$DOCKER_KEY_FPR" ] \
+ && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
+      > /etc/apt/sources.list.d/docker.list \
+ && apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      "docker-ce=5:$DOCKER_CE_MAJOR.*" "docker-ce-cli=5:$DOCKER_CE_MAJOR.*" \
+      "containerd.io=$CONTAINERD_MAJOR.*" docker-buildx-plugin >/dev/null
+EOF
+
+# Starts a fresh container for scenario $1 with image store $2 (containerd
+# or classic) and installs the timer twice.
+boot() {
+  local name=$1 store=$2 state
+  ctr=dev-agent-prune-$name-$$
+  docker run -d --name "$ctr" --privileged --cgroupns=private \
+    --tmpfs /run --tmpfs /run/lock --stop-signal SIGRTMIN+3 \
+    -v /var/lib/docker -v /var/lib/containerd \
+    -v "$repo:/src:ro" "$image" /usr/lib/systemd/systemd >/dev/null
+  for _ in $(seq 120); do
+    if state=$(in_ctr systemctl is-system-running 2>/dev/null) || [[ $state == degraded ]]; then break; fi
+    sleep 1
+  done
+  [[ $state == running || $state == degraded ]] || fail "container systemd did not finish booting (state '$state')"
+  if [[ $store == classic ]]; then
+    in_ctr sh -c 'echo "{\"features\": {\"containerd-snapshotter\": false}}" > /etc/docker/daemon.json'
+    in_ctr systemctl restart docker.service
+  fi
+  in_ctr docker info --format 'docker {{.ServerVersion}}, storage {{.Driver}} {{json .DriverStatus}}' \
+    | tee "$logs/$name-docker-info.txt"
+  for run in 1 2; do
+    in_ctr /src/provision.sh /src/versions.env docker-prune >"$logs/$name-provision-$run.log" 2>&1 \
+      || { cat "$logs/$name-provision-$run.log"; fail "provision.sh docker-prune run $run failed"; }
+  done
+  in_ctr mkdir -p /etc/systemd/system/docker-prune.service.d
+  set_env "PRUNE_AGE=${age}s" DISK_MAX_PERCENT=100
+}
+
+# Replaces the test drop-in with the given Environment= assignments.
+set_env() {
+  printf '[Service]\n' >"$logs/dropin.conf"
+  printf 'Environment=%s\n' "$@" >>"$logs/dropin.conf"
+  docker cp "$logs/dropin.conf" "$ctr:/etc/systemd/system/docker-prune.service.d/test.conf"
+  in_ctr systemctl daemon-reload
+}
+
+# Builds prune-test/$1 from $base; NONCE keeps each build out of the cache.
+# Build cache lists the RUN step unexpanded, as echo "$1-$NONCE".
+build() {
+  # shellcheck disable=SC2016 # $NONCE is the Dockerfile's
+  printf 'FROM %s\nARG NONCE\nRUN echo "%s-$NONCE" > /marker\n' "$base" "$1" \
+    | docker exec -i "$ctr" docker build -q --build-arg NONCE="$nonce" -t "prune-test/$1" - >/dev/null
+}
+
+fixtures() {
+  nonce=$RANDOM$RANDOM
+  in_ctr docker pull -q "$base" >/dev/null
+  in_ctr docker volume create prune-test-vol >/dev/null
+  in_ctr docker run --rm -v prune-test-vol:/v "$base" sh -c 'echo keep > /v/f'
+  build old
+  build stopped
+  build running
+  in_ctr docker create --name prune-test-stopped prune-test/stopped >/dev/null
+  in_ctr docker run -d --name prune-test-running prune-test/running sleep 3600 >/dev/null
+  sleep $((age + 5))
+  build fresh
+}
+
+# Prints each way the daemon's state differs from a correct prune; returns 1
+# if there is any.
+check_state() {
+  local bad=0 images containers cache
+  images=$(in_ctr docker image ls --format '{{.Repository}}' | grep '^prune-test/' | sort | paste -sd' ')
+  [[ $images == "prune-test/fresh prune-test/running prune-test/stopped" ]] \
+    || { echo "images: have [$images], want [prune-test/fresh prune-test/running prune-test/stopped]"; bad=1; }
+  containers=$(in_ctr docker ps -a --format '{{.Names}}={{.State}}' | sort | paste -sd' ')
+  [[ $containers == "prune-test-running=running prune-test-stopped=created" ]] \
+    || { echo "containers: have [$containers], want [prune-test-running=running prune-test-stopped=created]"; bad=1; }
+  if in_ctr docker volume inspect prune-test-vol >/dev/null 2>&1; then
+    [[ $(in_ctr docker run --rm -v prune-test-vol:/v prune-test/running cat /v/f) == keep ]] \
+      || { echo "volume: prune-test-vol lost its data"; bad=1; }
+  else
+    echo "volume: prune-test-vol is gone"; bad=1
+  fi
+  cache=$(in_ctr docker buildx du --verbose)
+  ! grep -qF 'echo "old-' <<<"$cache" || { echo "build cache: old build's RUN step still cached"; bad=1; }
+  grep -qF 'echo "fresh-' <<<"$cache" || { echo "build cache: fresh build's RUN step was pruned"; bad=1; }
+  return "$bad"
+}
+
+start_unit() { in_ctr systemctl start docker-prune.service; }
+
+save_journal() { in_ctr journalctl --no-pager -u docker-prune.service >"$logs/$1-journal.log"; }
+
+# The real script, with image store $1.
+real() {
+  local store=$1 name=real-$1
+  echo "=== real script, $store image store"
+  boot "$name" "$store"
+  in_ctr systemd-analyze verify /etc/systemd/system/docker-prune.service /etc/systemd/system/docker-prune.timer \
+    2>&1 | tee "$logs/$name-verify.log" || fail "systemd-analyze verify rejected the units"
+  for f in docker-prune:/usr/local/sbin/docker-prune docker-prune.service:/etc/systemd/system/docker-prune.service \
+    docker-prune.timer:/etc/systemd/system/docker-prune.timer; do
+    in_ctr cmp "/src/${f%%:*}" "${f#*:}" || fail "installed ${f#*:} differs from ${f%%:*}"
+  done
+  [[ $(in_ctr systemctl is-enabled docker-prune.timer) == enabled ]] || fail "docker-prune.timer is not enabled"
+  [[ $(in_ctr systemctl is-active docker-prune.timer) == active ]] || fail "docker-prune.timer is not active"
+  in_ctr systemctl list-timers --no-pager docker-prune.timer | tee "$logs/$name-timers.txt"
+  echo "PASS: units verify, installed twice, timer enabled and active"
+
+  fixtures
+  in_ctr docker image ls -a >"$logs/$name-images-before.txt"
+  start_unit || { save_journal "$name"; fail "docker-prune.service failed with DISK_MAX_PERCENT=100"; }
+  in_ctr docker image ls -a >"$logs/$name-images-after.txt"
+  check_state | tee "$logs/$name-check.txt" || { save_journal "$name"; fail "prune left the wrong state (above)"; }
+  echo "PASS: only the old unused image and old build cache removed; containers and volume kept"
+
+  set_env "PRUNE_AGE=${age}s" DISK_MAX_PERCENT=0
+  if start_unit; then save_journal "$name"; fail "docker-prune.service succeeded with DISK_MAX_PERCENT=0"; fi
+  in_ctr systemctl --failed --no-pager --plain --no-legend | tee "$logs/$name-failed.txt"
+  grep -q '^docker-prune.service ' "$logs/$name-failed.txt" || fail "systemctl --failed does not list docker-prune.service"
+  save_journal "$name"
+  grep -q 'still above 0% after pruning' "$logs/$name-journal.log" || fail "journal lacks the disk guard message"
+  echo "PASS: disk guard fails the unit"
+  cleanup
+}
+
+# Each mutant must make check_state report the violation matching $2.
+mutant() {
+  local name=$1 want=$2 sed_expr=$3 bytes status=0
+  echo "=== negative control: $name"
+  boot "mutant-$name" containerd
+  in_ctr sed -i "$sed_expr" /usr/local/sbin/docker-prune
+  in_ctr diff -u /src/docker-prune /usr/local/sbin/docker-prune >"$logs/mutant-$name.diff" || status=$?
+  ((status == 1)) || fail "mutant $name: diff exited $status, want 1 (files differ)"
+  bytes=$(wc -c <"$logs/mutant-$name.diff")
+  echo "    diff while applied: $logs/mutant-$name.diff ($bytes bytes)"
+  fixtures
+  start_unit || { save_journal "mutant-$name"; fail "mutant $name: unit failed before the state check"; }
+  save_journal "mutant-$name"
+  if check_state >"$logs/mutant-$name-check.txt"; then
+    fail "mutant $name: state check passed; it cannot tell the real script from this one"
+  fi
+  cat "$logs/mutant-$name-check.txt"
+  grep -q "$want" "$logs/mutant-$name-check.txt" || fail "mutant $name: check failed, but not with '$want'"
+  echo "PASS: state check catches $name"
+  cleanup
+}
+
+real containerd
+real classic
+
+# shellcheck disable=SC2016 # sed matches the script's literal $age
+mutant no-until '^images: .*want' 's/^docker image prune --all --force --filter "until=\$age"$/docker image prune --all --force/'
+mutant volumes '^volume: prune-test-vol is gone' 's/^docker image prune .*$/&\ndocker volume prune --all --force/'
+mutant system-prune '^containers: ' 's/^docker image prune /docker system prune /'
+
+echo "logs: $logs"

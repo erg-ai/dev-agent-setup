@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Docker image and build cache prune
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

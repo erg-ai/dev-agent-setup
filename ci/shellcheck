@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs shellcheck on every shell script in the repository.
+#
+# Usage: ci/shellcheck
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo"
+mapfile -t files < <(git ls-files | grep -vE '(^|/)(LICENSE|[^/]+\.(md|yml|service|timer))$')
+docker run --rm -v "$repo:/mnt:ro" -w /mnt koalaman/shellcheck:v0.10.0 -x -P SCRIPTDIR "${files[@]}"
+echo "shellcheck clean: ${files[*]}"

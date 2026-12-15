@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Serves the Omnigent web UI to the tailnet, and only the tailnet, at
+# https://<this node's MagicDNS name>/. Run once after joining the tailnet.
+# Re-running is safe.
+#
+# Usage: sudo enable-remote
+set -euo pipefail
+
+UNIT=omnigent.service
+ENV_FILE=/etc/dev-agent/omnigent-remote.env
+BACKEND=http://127.0.0.1:6767
+
+log() { echo "enable-remote: $*"; }
+die() { echo "enable-remote: ERROR: $*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "run as root: sudo $0"
+
+status=$(tailscale status --json) \
+  || die "'tailscale status' failed. Is tailscaled running? Check: systemctl status tailscaled"
+state=$(jq -r '.BackendState' <<<"$status")
+[[ $state == Running ]] \
+  || die "this node is not logged in to a tailnet (tailscale state: $state). Join it first with its tagged auth key, as in README.md: sudo tailscale up --auth-key=file:/dev/stdin --advertise-tags=<tag>"
+jq -e '(.Self.Tags // []) | length > 0' <<<"$status" >/dev/null \
+  || die "this node carries no tag, so it acts with its user's identity and the tailnet policy that isolates agent servers does not apply to it. Re-join with: sudo tailscale up --force-reauth --auth-key=file:/dev/stdin --advertise-tags=<tag>"
+jq -e '.CurrentTailnet.MagicDNSEnabled == true' <<<"$status" >/dev/null \
+  || die "MagicDNS is disabled for this tailnet. Enable it on the DNS page of the Tailscale admin console, then re-run."
+name=$(jq -r '.Self.DNSName | rtrimstr(".")' <<<"$status")
+jq -e --arg n "$name" '(.CertDomains // []) | index($n)' <<<"$status" >/dev/null \
+  || die "the tailnet does not have HTTPS certificates enabled (no certificate domain for $name). Enable HTTPS Certificates on the DNS page of the Tailscale admin console, then re-run."
+ip=$(jq -r '.Self.TailscaleIPs[0]' <<<"$status")
+origin=https://$name
+
+log "allowing WebSocket origin $origin"
+install -d -m 0755 "$(dirname "$ENV_FILE")"
+printf 'OMNIGENT_WS_ALLOWED_ORIGINS=%s\n' "$origin" > "$ENV_FILE.tmp"
+mv "$ENV_FILE.tmp" "$ENV_FILE"
+systemctl restart "$UNIT"
+for ((i = 0; i < 60; i++)); do
+  curl -fsS -o /dev/null -m 2 "$BACKEND/health" 2>/dev/null && break
+  sleep 2
+done
+curl -fsS -o /dev/null -m 2 "$BACKEND/health" \
+  || die "$UNIT did not answer on $BACKEND/health within 120s after restart. Check: journalctl -u $UNIT"
+
+log "tailscale serve: https://$name/ -> $BACKEND (tailnet only)"
+tailscale serve reset
+tailscale serve --bg --yes --https=443 "$BACKEND"
+serve=$(tailscale serve status --json)
+jq -e --arg hp "$name:443" --arg b "$BACKEND" '.Web[$hp].Handlers["/"].Proxy == $b' <<<"$serve" >/dev/null \
+  || die "tailscale serve did not record the proxy to $BACKEND for $name:443. Current config: $serve"
+jq -e '(.AllowFunnel // {}) | length == 0' <<<"$serve" >/dev/null \
+  || die "Funnel is on for this node; it must stay off. Current config: $serve"
+
+log "checking $origin through tailscale serve (the first request waits for the certificate)"
+curl -fsS -o /dev/null -m 120 --resolve "$name:443:$ip" "$origin/health" \
+  || die "$origin/health did not answer through tailscale serve"
+rc=0
+code=$(curl -sS -o /dev/null -w '%{http_code}' -m 10 --http1.1 --resolve "$name:443:$ip" \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H "Origin: $origin" \
+  "$origin/v1/sessions/updates" 2>/dev/null) || rc=$?
+[[ $code == 101 ]] \
+  || die "WebSocket handshake from origin $origin got HTTP $code (curl exit $rc), want 101. 403 means Omnigent rejected the origin; check $ENV_FILE and journalctl -u $UNIT"
+
+log "done. Open $origin/ from a device the tailnet policy allows."
