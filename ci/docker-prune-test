@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boots a privileged ubuntu:24.04 container under real systemd with its own
+# Boots a privileged ubuntu:26.04 container under real systemd with its own
 # Docker daemon (pinned major from versions.env), installs the prune timer
 # with `provision.sh VERSIONS_FILE docker-prune` (twice) and checks, once with
 # the containerd image store (Docker 29's default on a fresh install) and once
@@ -43,9 +43,10 @@ trap cleanup EXIT
 docker build -q -t "$image" \
   --build-arg DOCKER_KEY_URL="$DOCKER_KEY_URL" --build-arg DOCKER_KEY_FPR="$DOCKER_KEY_FPR" \
   --build-arg DOCKER_CE_MAJOR="$DOCKER_CE_MAJOR" --build-arg CONTAINERD_MAJOR="$CONTAINERD_MAJOR" \
+  --build-arg UBUNTU_CODENAME="$UBUNTU_CODENAME" \
   - <<'EOF' >/dev/null
-FROM ubuntu:24.04
-ARG DOCKER_KEY_URL DOCKER_KEY_FPR DOCKER_CE_MAJOR CONTAINERD_MAJOR
+FROM ubuntu:26.04
+ARG DOCKER_KEY_URL DOCKER_KEY_FPR DOCKER_CE_MAJOR CONTAINERD_MAJOR UBUNTU_CODENAME
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       systemd dbus ca-certificates curl gnupg iptables >/dev/null \
@@ -54,7 +55,7 @@ RUN apt-get update -qq \
  && curl -fsSL "$DOCKER_KEY_URL" -o /etc/apt/keyrings/docker.asc \
  && fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '$1=="fpr" {print $10; exit}') \
  && [ "$fpr" = "$DOCKER_KEY_FPR" ] \
- && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
+ && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $UBUNTU_CODENAME stable" \
       > /etc/apt/sources.list.d/docker.list \
  && apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \

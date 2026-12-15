@@ -1,6 +1,6 @@
 # dev-agent-setup
 
-Turns a fresh Ubuntu 24.04 server into a machine for one person's coding
+Turns a fresh Ubuntu 26.04 server into a machine for one person's coding
 agents (Claude Code, Codex, Pi), driven through Omnigent's web UI over
 Tailscale.
 
@@ -43,7 +43,7 @@ user has passwordless `sudo`; if it breaks the server, rebuild it.
 
 Every version, checksum and key fingerprint lives in
 [`versions.env`](versions.env). `provision.sh` refuses to run on anything but
-amd64 Ubuntu 24.04, because the pins and apt repositories are for that.
+amd64 Ubuntu 26.04, because the pins and apt repositories are for that.
 
 `omnigent.service` runs Omnigent as `agent`: its single-user server (web UI,
 no login) on `127.0.0.1:6767` and the host daemon. A weekly
@@ -54,7 +54,7 @@ and fails if `/` stays above 85% full.
 
 ### 1. Server
 
-- Ubuntu 24.04, x86 (amd64).
+- Ubuntu 26.04, x86 (amd64).
 - A provider firewall that allows only SSH inbound.
 - No private networks shared with other machines, and no secrets in
   cloud-init user data: the agent can read the metadata service.
@@ -188,9 +188,9 @@ Each needs only Docker and runs in CI on every PR, on `main`, and every
 Monday at 05:00 UTC, so a pin that vanishes upstream fails within a week.
 
 - `ci/shellcheck`
-- `ci/container-provision-test`: runs `provision.sh` twice in `ubuntu:24.04`
+- `ci/container-provision-test`: runs `provision.sh` twice in `ubuntu:26.04`
   and checks every version after each run; the second run must download
-  nothing. `provision.sh` must refuse Ubuntu 22.04 and a non-amd64
+  nothing. `provision.sh` must refuse Ubuntu 24.04 and a non-amd64
   architecture. Pass a directory to keep the logs.
 - `ci/negative-checksum-test`: a corrupted Node.js or Go sha256 must make
   provisioning fail with a checksum mismatch for that file.

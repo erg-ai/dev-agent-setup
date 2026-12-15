@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs provision.sh twice in a fresh ubuntu:24.04 container and checks tool
+# Runs provision.sh twice in a fresh ubuntu:26.04 container and checks tool
 # versions after each run; the second run must download nothing. Then checks
 # that provision.sh refuses another Ubuntu release and another architecture.
 # Not exercised here: the Docker daemon and omnigent.service (the container
@@ -11,7 +11,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 log_dir=$(realpath "${1:-$(mktemp -d)}")
 mkdir -p "$log_dir"
 
-docker run --rm -v "$repo:/src:ro" -v "$log_dir:/logs" ubuntu:24.04 bash -c '
+docker run --rm -v "$repo:/src:ro" -v "$log_dir:/logs" ubuntu:26.04 bash -c '
   set -euo pipefail
   for run in 1 2; do
     echo "=== provision run $run"
@@ -39,7 +39,7 @@ refuses() {
   echo "ok   provision.sh refused ($image $setup): $want"
 }
 
-refuses ubuntu:22.04 "" "runs Ubuntu 'jammy'"
-refuses ubuntu:24.04 \
+refuses ubuntu:24.04 "" "runs Ubuntu 'noble'"
+refuses ubuntu:26.04 \
   "printf '#!/bin/sh\necho arm64\n' > /usr/local/bin/dpkg && chmod +x /usr/local/bin/dpkg &&" \
   "this machine is arm64"

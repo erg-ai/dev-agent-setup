@@ -18,7 +18,7 @@ corrupt() {
   if cmp -s "$repo/versions.env" "$work/versions.env"; then
     echo "NEGATIVE TEST FAILED: could not corrupt $name" >&2; exit 1
   fi
-  docker run --rm -v "$repo:/src:ro" -v "$work:/bad:ro" ubuntu:24.04 \
+  docker run --rm -v "$repo:/src:ro" -v "$work:/bad:ro" ubuntu:26.04 \
     /src/provision.sh /bad/versions.env > "$work/out.log" 2>&1 || status=$?
   cat "$work/out.log"
   if ((status == 0)); then

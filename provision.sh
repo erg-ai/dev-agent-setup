@@ -71,7 +71,7 @@ root_phase() {
   arch=$(dpkg --print-architecture)
   [[ $arch == amd64 ]] || die "this machine is $arch; versions.env pins amd64 builds only"
   codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
-  [[ $codename == noble ]] || die "this machine runs Ubuntu '$codename'; the apt repositories here are for Ubuntu 24.04 (noble)"
+  [[ $codename == "$UBUNTU_CODENAME" ]] || die "this machine runs Ubuntu '$codename'; versions.env is for '$UBUNTU_CODENAME'"
   export DEBIAN_FRONTEND=noninteractive
   local apt_install=(apt-get install -y -q --no-install-recommends)
 
@@ -90,11 +90,11 @@ root_phase() {
   fetch_key "$DOCKER_KEY_URL" "$DOCKER_KEY_FPR" /etc/apt/keyrings/docker.asc
   fetch_key "$GH_KEY_URL" "$GH_KEY_FPR" /etc/apt/keyrings/githubcli-archive-keyring.gpg
   fetch_key "$TAILSCALE_KEY_URL" "$TAILSCALE_KEY_FPR" /etc/apt/keyrings/tailscale-archive-keyring.gpg
-  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
+  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $UBUNTU_CODENAME stable" \
     > /etc/apt/sources.list.d/docker.list
   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
     > /etc/apt/sources.list.d/github-cli.list
-  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main" \
+  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu $UBUNTU_CODENAME main" \
     > /etc/apt/sources.list.d/tailscale.list
   apt-get update -q
 
